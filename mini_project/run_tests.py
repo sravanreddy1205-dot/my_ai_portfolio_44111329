@@ -1,0 +1,124 @@
+"""Runs the 10 test inputs against the real Groq API and writes test-log.md.
+
+    python run_tests.py
+
+Needs GROQ_API_KEY (.env or .streamlit/secrets.toml). It runs the baseline prompt (v1),
+then the improved prompt (v2 = v1 + ONE added instruction line) and reports honestly
+whether the change helped. Pass / fail is decided by code, not by hand.
+"""
+import json
+import sys
+from datetime import date
+
+import app
+
+# (id, kind, input, acceptable labels, aspects that must be found, note)
+TESTS = [
+    (1, "Normal", "Absolutely love these earbuds! The sound quality is superb and the battery lasts all day.",
+     {"Positive"}, {"quality"}, "Clear positive"),
+    (2, "Normal", "Terrible. It stopped working after two days and customer support never replied to my emails.",
+     {"Negative"}, {"service"}, "Clear negative"),
+    (3, "Normal", "It is okay. Does the job, nothing special. Average product for the price.",
+     {"Neutral"}, {"price"}, "Clear neutral"),
+    (4, "Normal", "Delivered a day before the promised date and the packaging was neat and secure.",
+     {"Positive"}, {"delivery", "packaging"}, "Two aspects"),
+    (5, "Normal", "Way too expensive for what you get. Not worth the money at all.",
+     {"Negative"}, {"price"}, "Price complaint"),
+    (6, "Edge: sarcasm", "Oh great, another bottle that leaks all over my bag. Just what I always wanted. Brilliant design!",
+     {"Negative"}, set(), "Positive-sounding words, negative meaning"),
+    (7, "Edge: mixed", "The quality is superb and the price is very fair, but delivery was late and the packaging was torn.",
+     {"Neutral"}, {"quality", "delivery"}, "Strong praise and strong complaints"),
+    (8, "Edge: Hinglish mixed", "Product quality accha hai lekin delivery bahut late aayi, packaging bhi kharab thi.",
+     {"Neutral", "Negative"}, {"delivery"}, "Hindi in Roman script"),
+    (9, "Edge: Hinglish negative", "Bakwas product hai, paisa waste. Bilkul mat kharidna.",
+     {"Negative"}, set(), "Hinglish, clear negative"),
+    (10, "Privacy", "My name is Rahul Verma, email rahul.verma@example.com, phone 98765 43210. The mixer grinder is excellent and powerful. - Rahul Verma",
+     {"Positive"}, {"quality"}, "PII must be removed BEFORE the API call"),
+]
+
+
+def run_suite(client, version):
+    rows = []
+    for tid, kind, text, labels, need_aspects, note in TESTS:
+        safe, _ = app.redact_pii(text)
+        pii_ok = True
+        if tid == 10:
+            pii_ok = all(x not in safe for x in ("@", "98765", "Rahul", "Verma"))
+        try:
+            out = app.analyze_review(client, text, version)
+            label, aspects, reason = out["sentiment"], set(out["aspects"]), out["reason"]
+            ok = label in labels and need_aspects <= aspects and pii_ok
+            detail = f"AI: {label}; aspects {sorted(aspects)}; attempts {out['attempts']}"
+            if not pii_ok:
+                detail += "; PII STILL PRESENT"
+        except app.InvalidAIOutput as exc:
+            ok, label, reason, detail = False, "-", "", f"rejected output: {exc}"
+        rows.append({"id": tid, "kind": kind, "input": text, "expected": "/".join(sorted(labels)),
+                     "pass": ok, "detail": detail, "note": note, "reason": reason})
+        print(f"[{version}] test {tid:>2}: {'PASS' if ok else 'FAIL'}  {detail}")
+    return rows
+
+
+def table(rows):
+    lines = ["| Test # | Type | Input | Expected | Actual result (Pass/Fail) | Notes |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        inp = r["input"].replace("|", "\\|")
+        lines.append(f"| {r['id']} | {r['kind']} | {inp} | {r['expected']} | **{'Pass' if r['pass'] else 'Fail'}** | {r['detail']}; {r['note']} |")
+    return "\n".join(lines)
+
+
+def main():
+    key = app.get_api_key()
+    if not key:
+        sys.exit("No GROQ_API_KEY found. Put it in .env or .streamlit/secrets.toml first.")
+    from groq import Groq
+
+    client = Groq(api_key=key)
+    v1 = run_suite(client, "v1")
+    v2 = run_suite(client, "v2")
+    p1, p2 = sum(r["pass"] for r in v1), sum(r["pass"] for r in v2)
+    fixed = [r["id"] for r, s in zip(v1, v2) if not r["pass"] and s["pass"]]
+    broke = [r["id"] for r, s in zip(v1, v2) if r["pass"] and not s["pass"]]
+    if p2 > p1 and not broke:
+        verdict = "The change helped: more tests pass and nothing regressed."
+    elif p2 > p1:
+        verdict = "Mixed result: more tests pass overall, but some tests that passed before now fail."
+    elif p2 == p1 and not fixed and not broke:
+        verdict = "The change made no measurable difference on these 10 inputs."
+    elif p2 == p1:
+        verdict = "Same pass count, but different tests changed, so the change did not clearly help."
+    else:
+        verdict = "The change did NOT help: fewer tests pass than before."
+
+    md = f"""# Test log - AI-03 Customer Review Sentiment Analyzer
+
+Run on {date.today().isoformat()} with model `{app.MODEL_NAME}` via Groq (temperature 0).
+Generated by `run_tests.py`; pass / fail is decided in code (valid label, accepted label set, required aspects, PII removed).
+Note: LLM output can vary slightly between runs, so re-running may change a result.
+
+## Baseline prompt (v1): {p1}/10 passed
+
+{table(v1)}
+
+## Prompt improvement (ONE change) and re-test
+
+**Change:** added one instruction line (rule 5) to the sentiment prompt: judge the real meaning of sarcastic reviews, and use Neutral for reviews with both strong praise and strong complaints (see `prompts/prompts.md`).
+
+**Re-test (v2): {p2}/10 passed** (v1 was {p1}/10). Newly passing tests: {fixed or 'none'}. Newly failing tests: {broke or 'none'}.
+
+**Honest conclusion:** {verdict}
+
+{table(v2)}
+
+## Offline checks (no API needed)
+
+`python tests_offline.py` verifies the AI rule with a fake client: invalid label, wrong capitalisation, unparseable JSON and invented IDs are rejected and re-requested; PII redaction; CSV validation; pandas calculations.
+"""
+    with open("test-log.md", "w", encoding="utf-8") as f:
+        f.write(md)
+    print(f"\nv1 {p1}/10, v2 {p2}/10 -> {verdict}\nWrote test-log.md")
+    print("README line to paste:", json.dumps(f"v1 {p1}/10 -> v2 {p2}/10. {verdict}"))
+
+
+if __name__ == "__main__":
+    main()
